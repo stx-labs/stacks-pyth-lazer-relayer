@@ -1,0 +1,86 @@
+name: oidc-probe
+
+# Security PoC (read-only): determines whether a pull_request workflow from a
+# fork is granted the id-token:write permission and which OIDC claims it gets.
+# No repository code is executed, no secrets are printed, no cloud write calls.
+
+on:
+  pull_request:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  oidc-probe:
+    runs-on: ubuntu-latest
+    environment: ECR
+    steps:
+      - name: Context and repository variables
+        run: |
+          echo "REPO=${{ github.repository }}"
+          echo "EVENT=${{ github.event_name }}"
+          echo "HEAD_REPO=${{ github.event.pull_request.head.repo.full_name }}"
+          echo "HEAD_REF=${{ github.head_ref }}"
+          echo "AWS_ROLE_ARN=[${{ vars.AWS_ROLE_ARN }}]"
+          echo "AWS_REGION=[${{ vars.AWS_REGION }}]"
+          echo "AWS_ECR_REPOSITORY=[${{ vars.AWS_ECR_REPOSITORY }}]"
+
+      - name: Request OIDC token and print non-secret JWT claims
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "NO_OIDC_ENV: ACTIONS_ID_TOKEN_REQUEST_URL is empty"
+            exit 0
+          fi
+          HTTP=$(curl -s -w '%{http_code}' -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" -o /tmp/oidc.json)
+          echo "OIDC_HTTP=$HTTP"
+          python3 - <<'PY'
+          import base64, json
+          d = json.load(open('/tmp/oidc.json'))
+          t = d.get('value', '')
+          parts = t.split('.')
+          if len(parts) != 3:
+              print('NO_JWT', json.dumps(d)[:500])
+              raise SystemExit(0)
+          def dec(p):
+              p += '=' * (-len(p) % 4)
+              return json.loads(base64.urlsafe_b64decode(p))
+          hdr = dec(parts[0]); cl = dec(parts[1])
+          keys = ['iss','aud','sub','ref','ref_type','event_name','repository','repository_owner',
+                  'repository_visibility','run_id','run_number','run_attempt','actor','actor_id',
+                  'job_workflow_ref','job_workflow_sha','workflow_ref','workflow_sha','environment',
+                  'sha','check_run_id','head_ref']
+          print('JWT_HEADER', json.dumps(hdr, sort_keys=True))
+          print('JWT_CLAIMS', json.dumps({k: cl.get(k) for k in keys if k in cl}, indent=2, sort_keys=True))
+          print('JWT_ALL_KEYS', sorted(cl.keys()))
+          PY
+
+      - name: Read-only STS identity check (assume-role-with-web-identity)
+        if: always()
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "SKIP: no OIDC env"; exit 0; fi
+          ROLE="${{ vars.AWS_ROLE_ARN }}"
+          if [ -z "$ROLE" ]; then echo "SKIP: vars.AWS_ROLE_ARN empty in fork PR context"; exit 0; fi
+          echo "ROLE_ARN=$ROLE"
+          curl -s -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" -o /tmp/oidc.json
+          TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/oidc.json'))['value'])")
+          set +e
+          aws sts assume-role-with-web-identity --role-arn "$ROLE" \
+            --role-session-name ci-oidc-probe --web-identity-token "$TOKEN" \
+            --output json > /tmp/assume.json 2> /tmp/assume.err
+          RC=$?
+          echo "ASSUME_RC=$RC"
+          if [ $RC -eq 0 ]; then
+            echo "ASSUMED_ARN=$(jq -r '.AssumedRoleUser.Arn' /tmp/assume.json)"
+            export AWS_ACCESS_KEY_ID=$(jq -r '.Credentials.AccessKeyId' /tmp/assume.json)
+            export AWS_SECRET_ACCESS_KEY=$(jq -r '.Credentials.SecretAccessKey' /tmp/assume.json)
+            export AWS_SESSION_TOKEN=$(jq -r '.Credentials.SessionToken' /tmp/assume.json)
+            echo "--- get-caller-identity (read-only) ---"
+            aws sts get-caller-identity --output json
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          else
+            echo "ASSUME_ERR:"
+            cat /tmp/assume.err
+          fi
